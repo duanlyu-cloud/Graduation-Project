@@ -1,0 +1,67 @@
+DATA:
+  dataset: refcoco
+  mask_root: datasets/masks/refcoco
+  train_lmdb: datasets/lmdb/refcoco/train.lmdb
+  train_split: train
+  val_lmdb: datasets/lmdb/refcoco/testA.lmdb
+  val_split: testA
+Distributed:
+  dist_backend: nccl
+  dist_url: env://
+  multiprocessing_distributed: false
+  rank: 0
+  world_size: 1
+
+TEST:
+  test_lmdb: datasets/lmdb/refcoco/testB.lmdb
+  test_split: testB
+  visualize: false
+  weight: exp/refcoco/refcoco_improve_final/best_model.pth
+
+TRAIN:
+  base_lr: 0.0002 
+
+  batch_size: 16
+  batch_size_val: 16
+  accumulation_steps: 4
+
+  clip_pretrain: pretrain/RN50.pt
+  dim_ffn: 2048
+  dropout: 0.2
+  epochs: 50
+  evaluate: true
+  exp_name: refcoco_improve_final
+  fpn_in: [512, 1024, 1024]
+  fpn_out:  [256, 512, 1024]
+  input_size: 416
+  intermediate: false
+  lr_decay: 0.1
+  lr_multi: 0.1
+  manual_seed: 0
+  max_norm: 0.0
+  milestones: [40, 45] # 一次修改45，二次修改45，48
+  num_head: 8
+  num_layers: 3
+  output_folder: exp/refcoco
+  print_freq: 100
+  resume: exp/refcoco/refcoco_improve_final/last_model.pth
+  save_freq: 1
+  start_epoch: 0
+  sync_bn: False
+  vis_dim: 512
+  weight: 
+  weight_decay: 0.0001
+  word_dim: 1024
+  word_len: 17
+  workers: 4
+  workers_val: 4
+  
+  warmup: 2000 # 二次修改
+  clip_norm: 1.0 # 二次修改
+
+# pointing loss
+  pointing_loss_start_epoch: 15  # 从第15个epoch开始启用点损失
+  use_pointing_loss: True
+  pointing_loss_weight: 0.15
+  pointing_temperature: 0.5
+

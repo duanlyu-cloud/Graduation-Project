@@ -1,0 +1,60 @@
+DATA:
+  dataset: refcoco+
+  train_lmdb: datasets/lmdb/refcoco+/train.lmdb
+  train_split: train
+  val_lmdb: datasets/lmdb/refcoco+/val.lmdb
+  val_split: val
+  mask_root: datasets/masks/refcoco+
+
+TRAIN:
+  # Base Arch
+  clip_pretrain: pretrain/RN50.pt
+  input_size: 416
+  word_len: 17
+  word_dim: 1024
+  vis_dim: 512
+  fpn_in: [512, 1024, 1024]
+  fpn_out: [256, 512, 1024]
+  sync_bn: False # 单卡改为 False
+  # Decoder
+  num_layers: 3
+  num_head: 8
+  dim_ffn: 2048
+  dropout: 0.1
+  intermediate: False
+  # Training Setting
+
+  workers: 4  # data loader workers # 减少到 4（原来是 32）
+  workers_val: 4 # 减少到 4（原来是 16）
+  epochs: 50
+  milestones: [35]
+  start_epoch: 0
+
+  batch_size: 12  # 从 64 减少到 8（24GB 显存可用）  # batch size for training
+  batch_size_val: 12  # 验证也使用 8  # batch size for validation during training, memory and speed tradeoff
+
+  base_lr: 0.0001
+  lr_decay: 0.1
+  lr_multi: 0.1
+  weight_decay: 0.
+  max_norm: 0.
+  manual_seed: 0
+  print_freq: 100
+  # Resume & Save
+  exp_name: CRIS_R50
+  output_folder: exp/refcoco+
+  save_freq: 1
+  weight:  # path to initial weight (default: none)
+  resume:  # path to latest checkpoint (default: none)
+  evaluate: True  # evaluate on validation set, extra gpu memory needed and small batch_size_val is recommend
+Distributed:
+  dist_url: tcp://localhost:3685
+  dist_backend: 'nccl'
+  multiprocessing_distributed: False  # 单卡改为 False
+  world_size: 1
+  rank: 0
+TEST:
+  test_split: val-test
+  test_split: val, testA, testB
+  test_lmdb: datasets/lmdb/refcoco/val.lmdb
+  visualize: True

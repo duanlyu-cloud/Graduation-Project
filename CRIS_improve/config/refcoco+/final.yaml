@@ -1,0 +1,74 @@
+DATA:
+  dataset: refcoco+
+  mask_root: datasets/masks/refcoco+
+  train_lmdb: datasets/lmdb/refcoco+/train.lmdb
+  train_split: train
+  val_lmdb: datasets/lmdb/refcoco+/testA.lmdb
+  val_split: testA
+
+Distributed:
+  dist_backend: nccl
+  dist_url: env://          # 改：tcp→env://，避免握手卡死
+  multiprocessing_distributed: false
+  rank: 0
+  world_size: 1
+
+TRAIN:
+  # Base Arch
+  clip_pretrain: pretrain/RN50.pt
+  input_size: 416
+  word_len: 17
+  word_dim: 1024
+  vis_dim: 512
+  fpn_in: [512, 1024, 1024]
+  fpn_out: [256, 512, 1024]
+  sync_bn: false 
+  # Decoder
+  num_layers: 3
+  num_head: 8
+  dim_ffn: 2048
+  dropout: 0.2
+  intermediate: False
+  # Training Setting
+  workers: 4
+  workers_val: 4
+
+  epochs: 50
+  milestones: [45,48]
+  start_epoch: 0
+
+  batch_size: 16
+  batch_size_val: 16
+  accumulation_steps: 4
+
+  base_lr: 0.0002
+  lr_decay: 0.1
+  lr_multi: 0.1
+  weight_decay: 0.0001
+  max_norm: 0.
+  manual_seed: 0
+  print_freq: 100
+
+  warmup: 1000
+  clip_norm: 1.0
+
+  # pointing loss
+  pointing_loss_start_epoch: 15   # 改：21→15，更早引入pointing监督
+  use_pointing_loss: True
+  pointing_loss_weight: 0.15
+  pointing_temperature: 0.5
+
+  # Resume & Save
+  exp_name: refcoco+_improve_final
+  output_folder: exp/refcoco+
+  save_freq: 1
+  weight:
+  resume: 
+  evaluate: True
+
+TEST:
+  test_split: testA
+  test_lmdb: datasets/lmdb/refcoco+/testA.lmdb
+  visualize: False
+  weight: exp/refcoco+/refcoco+_improve_final/best_model.pth 
+

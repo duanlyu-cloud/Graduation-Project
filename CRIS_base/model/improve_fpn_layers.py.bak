@@ -1,0 +1,420 @@
+# ==========================================
+# Improved CRIS FPN
+# Text-Guided Adaptive FPN
+# 推荐版（稳定 + 轻量 + 易涨点）
+# ==========================================
+
+import math
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ==========================================
+# Basic Layers
+# ==========================================
+
+def conv_layer(in_dim, out_dim, kernel_size=1, padding=0, stride=1):
+    return nn.Sequential(
+        nn.Conv2d(in_dim,
+                  out_dim,
+                  kernel_size,
+                  stride,
+                  padding,
+                  bias=False),
+        nn.BatchNorm2d(out_dim),
+        nn.ReLU(True)
+    )
+
+
+def linear_layer(in_dim, out_dim, bias=False):
+    return nn.Sequential(
+        nn.Linear(in_dim, out_dim, bias),
+        nn.BatchNorm1d(out_dim),
+        nn.ReLU(True)
+    )
+
+
+# ==========================================
+# CoordConv
+# ==========================================
+
+class CoordConv(nn.Module):
+
+    def __init__(self,
+                 in_channels,
+                 out_channels,
+                 kernel_size=3,
+                 padding=1,
+                 stride=1):
+        super().__init__()
+
+        self.conv1 = conv_layer(
+            in_channels + 2,
+            out_channels,
+            kernel_size,
+            padding,
+            stride
+        )
+
+    def add_coord(self, x):
+
+        b, _, h, w = x.size()
+
+        x_range = torch.linspace(-1, 1, w, device=x.device)
+        y_range = torch.linspace(-1, 1, h, device=x.device)
+
+        y, x_coord = torch.meshgrid(
+            y_range,
+            x_range,
+            indexing='ij'
+        )
+
+        y = y.expand([b, 1, -1, -1])
+        x_coord = x_coord.expand([b, 1, -1, -1])
+
+        coord_feat = torch.cat([x_coord, y], 1)
+
+        x = torch.cat([x, coord_feat], 1)
+
+        return x
+
+    def forward(self, x):
+
+        x = self.add_coord(x)
+        x = self.conv1(x)
+
+        return x
+
+
+# ==========================================
+# SE Attention
+# ==========================================
+
+class SEBlock(nn.Module):
+
+    def __init__(self, channels, reduction=16):
+        super().__init__()
+
+        self.pool = nn.AdaptiveAvgPool2d(1)
+
+        self.fc = nn.Sequential(
+            nn.Conv2d(channels,
+                      channels // reduction,
+                      1,
+                      bias=False),
+
+            nn.ReLU(True),
+
+            nn.Conv2d(channels // reduction,
+                      channels,
+                      1,
+                      bias=False),
+
+            nn.Sigmoid()
+        )
+
+    def forward(self, x):
+
+        weight = self.fc(self.pool(x))
+
+        return x * weight
+
+
+# ==========================================
+# FPN
+# ==========================================
+
+class FPN(nn.Module):
+
+    def __init__(self,
+                 in_channels=[512, 1024, 1024],
+                 out_channels=[256, 512, 1024]):
+
+        super(FPN, self).__init__()
+
+        # ======================================
+        # Text Projection
+        # ======================================
+
+        self.txt_proj = linear_layer(
+            in_channels[2],
+            out_channels[2]
+        )
+
+        # ======================================
+        # Fusion Stage 1
+        # ======================================
+
+        self.f1_v_proj = conv_layer(
+            in_channels[2],
+            out_channels[2],
+            1,
+            0
+        )
+
+        self.norm_layer = nn.Sequential(
+            nn.BatchNorm2d(out_channels[2]),
+            nn.ReLU(True)
+        )
+
+        # ======================================
+        # Fusion Stage 2
+        # ======================================
+
+        self.f2_v_proj = conv_layer(
+            in_channels[1],
+            out_channels[1],
+            3,
+            1
+        )
+
+        self.f2_cat = conv_layer(
+            out_channels[2] + out_channels[1],
+            out_channels[1],
+            1,
+            0
+        )
+
+        # ======================================
+        # Fusion Stage 3
+        # ======================================
+
+        self.f3_v_proj = conv_layer(
+            in_channels[0],
+            out_channels[0],
+            3,
+            1
+        )
+
+        self.f3_cat = conv_layer(
+            out_channels[0] + out_channels[1],
+            out_channels[1],
+            1,
+            0
+        )
+
+        # ======================================
+        # Multi-scale Projection
+        # ======================================
+
+        self.f4_proj5 = conv_layer(
+            out_channels[2],
+            out_channels[1],
+            3,
+            1
+        )
+
+        self.f4_proj4 = conv_layer(
+            out_channels[1],
+            out_channels[1],
+            3,
+            1
+        )
+
+        self.f4_proj3 = conv_layer(
+            out_channels[1],
+            out_channels[1],
+            3,
+            1
+        )
+
+        # ======================================
+        # Learnable Scale Fusion
+        # ======================================
+
+        self.scale_weights = nn.Parameter(
+            torch.ones(3)
+        )
+
+        # ======================================
+        # Text-guided Gate
+        # ======================================
+
+        self.text_gate = nn.Sequential(
+            nn.Conv2d(
+                out_channels[2],
+                out_channels[1],
+                1,
+                bias=False
+            ),
+
+            nn.BatchNorm2d(out_channels[1]),
+
+            nn.Sigmoid()
+        )
+
+        # ======================================
+        # SE Attention
+        # ======================================
+
+        self.se = SEBlock(
+            3 * out_channels[1],
+            reduction=16
+        )
+
+        # ======================================
+        # Aggregation
+        # ======================================
+
+        self.aggr = conv_layer(
+            3 * out_channels[1],
+            out_channels[1],
+            1,
+            0
+        )
+
+        # ======================================
+        # CoordConv Enhancement
+        # ======================================
+
+        self.coordconv = nn.Sequential(
+
+            CoordConv(
+                out_channels[1],
+                out_channels[1],
+                3,
+                1
+            ),
+
+            conv_layer(
+                out_channels[1],
+                out_channels[1],
+                3,
+                1
+            )
+        )
+
+    def forward(self, imgs, state):
+
+        # ======================================
+        # Backbone Features
+        # ======================================
+
+        v3, v4, v5 = imgs
+
+        # ======================================
+        # Text Projection
+        # ======================================
+
+        state = self.txt_proj(state)
+
+        state = state.unsqueeze(-1).unsqueeze(-1)
+
+        # ======================================
+        # Stage P5
+        # ======================================
+
+        f5 = self.f1_v_proj(v5)
+
+        # 原始 CRIS 文本门控
+        f5 = self.norm_layer(f5 * state)
+
+        # ======================================
+        # Stage P4
+        # ======================================
+
+        f4 = self.f2_v_proj(v4)
+
+        f5_up = F.interpolate(
+            f5,
+            scale_factor=2,
+            mode='bilinear',
+            align_corners=False
+        )
+
+        f4 = self.f2_cat(
+            torch.cat([f4, f5_up], dim=1)
+        )
+
+        # ======================================
+        # Stage P3
+        # ======================================
+
+        f3 = self.f3_v_proj(v3)
+
+        f3 = F.avg_pool2d(f3, 2, 2)
+
+        f3 = self.f3_cat(
+            torch.cat([f3, f4], dim=1)
+        )
+
+        # ======================================
+        # Multi-scale Projection
+        # ======================================
+
+        fq5 = self.f4_proj5(f5)
+
+        fq4 = self.f4_proj4(f4)
+
+        fq3 = self.f4_proj3(f3)
+
+        fq5 = F.interpolate(
+            fq5,
+            scale_factor=2,
+            mode='bilinear',
+            align_corners=False
+        )
+
+        # ======================================
+        # Text-guided Scale Gate
+        # ======================================
+
+        text_mask = self.text_gate(state)
+
+        text_mask = F.interpolate(
+            text_mask,
+            size=fq3.shape[-2:],
+            mode='nearest'
+        )
+
+        fq3 = fq3 * text_mask
+        fq4 = fq4 * text_mask
+        fq5 = fq5 * text_mask
+
+        # ======================================
+        # Learnable Scale Fusion
+        # ======================================
+
+        scale = F.softmax(
+            self.scale_weights,
+            dim=0
+        )
+
+        fq3 = fq3 * scale[0]
+        fq4 = fq4 * scale[1]
+        fq5 = fq5 * scale[2]
+
+        # ======================================
+        # Multi-scale Fusion
+        # ======================================
+
+        fq = torch.cat(
+            [fq3, fq4, fq5],
+            dim=1
+        )
+
+        # ======================================
+        # SE Attention
+        # ======================================
+
+        fq = self.se(fq)
+
+        # ======================================
+        # Aggregation
+        # ======================================
+
+        fq = self.aggr(fq)
+
+        # ======================================
+        # CoordConv Refinement
+        # ======================================
+
+        fq = self.coordconv(fq)
+
+        # ======================================
+        # Output
+        # ======================================
+
+        return fq

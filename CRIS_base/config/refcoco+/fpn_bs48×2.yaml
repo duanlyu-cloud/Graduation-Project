@@ -1,0 +1,61 @@
+DATA:
+  dataset: refcoco+
+  mask_root: datasets/masks/refcoco+
+  train_lmdb: datasets/lmdb/refcoco+/train.lmdb
+  train_split: train
+  val_lmdb: datasets/lmdb/refcoco+/testA.lmdb
+  val_split: testA
+Distributed:
+  dist_backend: nccl
+  dist_url: tcp://localhost:29500
+  multiprocessing_distributed: true
+  rank: 0
+  world_size: 3
+TEST:
+  test_lmdb: datasets/lmdb/refcoco+/testA.lmdb
+  test_split: testA
+  visualize: false
+  weight: exp/refcoco+/refcoco+_fpn_acc_bs48/best_model.pth
+
+TRAIN:
+  base_lr: 0.00015           # 👈 按 batch 比例放大 2 倍
+
+  batch_size: 48         # 👈 改成 32
+  batch_size_val: 48
+  accumulation_steps: 2    # 👈 梯度累积 3 步 → 有效 batch 96
+
+  clip_pretrain: pretrain/RN50.pt
+  dim_ffn: 2048
+  dropout: 0.2
+  epochs: 50
+  evaluate: true
+  exp_name: refcoco+_fpn_acc_bs48
+  fpn_in: [512, 1024, 1024]
+  fpn_out:  [256, 512, 1024]
+  input_size: 416
+  intermediate: false
+  lr_decay: 0.1
+  lr_multi: 0.1
+  manual_seed: 0
+  max_norm: 0.0
+  milestones: [45, 48]
+  num_head: 8
+  num_layers: 3
+  output_folder: exp/refcoco+
+  print_freq: 100
+  resume: 
+  save_freq: 1
+  start_epoch: 0
+  sync_bn: True
+  vis_dim: 512
+  weight: 
+  weight_decay: 0.00001
+  word_dim: 1024
+  word_len: 17
+  workers: 4
+  workers_val: 4
+
+  warmup: 2000
+  clip_norm: 1.0
+
+  use_pointing_loss: False

@@ -1,0 +1,107 @@
+DATA:
+  dataset: refcoco+
+  train_lmdb: datasets/lmdb/refcoco+/train.lmdb
+  train_split: train
+  val_lmdb: datasets/lmdb/refcoco+/val.lmdb
+  val_split: val
+  mask_root: datasets/masks/refcoco+
+
+TRAIN:
+  # Base Arch
+  clip_pretrain: pretrain/RN50.pt
+  input_size: 416
+  word_len: 17
+  word_dim: 1024
+  vis_dim: 512
+  fpn_in: [512, 1024, 1024]
+  fpn_out: [256, 512, 1024]
+  sync_bn: False
+  # Decoder
+  num_layers: 3
+  num_head: 8
+  dim_ffn: 2048
+  dropout: 0.2
+  intermediate: False
+  # Training Setting
+  workers: 4
+  workers_val: 4
+
+  epochs: 50
+  milestones: [45]
+  start_epoch: 0
+
+  batch_size: 48
+  batch_size_val: 48
+
+  base_lr: 0.00005
+  lr_decay: 0.1
+  lr_multi: 0.1
+  weight_decay: 0.00001
+  max_norm: 0.
+  manual_seed: 0
+  print_freq: 100
+
+  # warmup: 1000
+  # clip_norm: 1.0
+
+  # Resume & Save
+  exp_name: refcoco+_base1
+  output_folder: exp/refcoco+
+  save_freq: 1
+  weight:
+  resume:
+  evaluate: True
+
+# TRAIN:
+#   # Base Arch
+#   clip_pretrain: pretrain/RN50.pt
+#   input_size: 416
+#   word_len: 17
+#   word_dim: 1024
+#   vis_dim: 512
+#   fpn_in: [512, 1024, 1024]
+#   fpn_out: [256, 512, 1024]
+#   sync_bn: False
+#   # Decoder
+#   num_layers: 3
+#   num_head: 8
+#   dim_ffn: 2048
+#   dropout: 0.2
+#   intermediate: False
+#   # Training Setting
+
+#   workers: 4  # data loader workers
+#   workers_val: 4
+
+#   epochs: 50
+#   milestones: [35]
+#   start_epoch: 0
+
+#   batch_size: 48  # batch size for training
+#   batch_size_val: 48  # batch size for validation during training, memory and speed tradeoff
+
+#   base_lr: 0.00005
+#   lr_decay: 0.1
+#   lr_multi: 0.1
+#   weight_decay: 0.00001
+#   max_norm: 0.
+#   manual_seed: 0
+#   print_freq: 100
+#   # Resume & Save
+#   exp_name: CRIS_R50
+#   output_folder: exp/refcoco+
+#   save_freq: 1
+#   weight:  # path to initial weight (default: none)
+#   resume:  # path to latest checkpoint (default: none)
+#   evaluate: True  # evaluate on validation set, extra gpu memory needed and small batch_size_val is recommend
+Distributed:
+  dist_url: tcp://localhost:3685
+  dist_backend: 'nccl'
+  multiprocessing_distributed: False
+  world_size: 1
+  rank: 0
+TEST:
+  test_split: testA
+  test_lmdb: datasets/lmdb/refcoco+/testA.lmdb
+  visualize: False
+  weight: exp/refcoco+/CRIS_R50/best_model.pth

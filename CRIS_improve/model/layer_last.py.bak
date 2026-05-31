@@ -1,0 +1,443 @@
+# ====================================================================
+# Improved CRIS FPN + Original Projector & TransformerDecoder
+# 改动汇总（相对原版）：
+#   1. FiLM 文本融合：f5/f4/f3 均改为 gamma/beta 双路调制
+#   2. LanguageSE：SE 通道注意力融合文本向量，替换原纯视觉 SEBlock
+#   3. Laplacian EdgeEnhance：用固定 Laplacian 核提取真实边界高频
+#   接口完全兼容原版，Projector / TransformerDecoder 未改动
+# ====================================================================
+
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+
+# ==========================================
+# Basic Layers
+# ==========================================
+
+def conv_layer(in_dim, out_dim, kernel_size=1, padding=0, stride=1):
+    return nn.Sequential(
+        nn.Conv2d(in_dim, out_dim, kernel_size, stride, padding, bias=False),
+        nn.BatchNorm2d(out_dim),
+        nn.ReLU(True)
+    )
+
+
+def linear_layer(in_dim, out_dim, bias=False):
+    return nn.Sequential(
+        nn.Linear(in_dim, out_dim, bias),
+        nn.BatchNorm1d(out_dim),
+        nn.ReLU(True)
+    )
+
+
+# ==========================================
+# CoordConv
+# ==========================================
+
+class CoordConv(nn.Module):
+
+    def __init__(self, in_channels, out_channels, kernel_size=3, padding=1, stride=1):
+        super().__init__()
+        self.conv1 = conv_layer(in_channels + 2, out_channels, kernel_size, padding, stride)
+
+    def add_coord(self, x):
+        b, _, h, w = x.size()
+        x_range = torch.linspace(-1, 1, w, device=x.device)
+        y_range = torch.linspace(-1, 1, h, device=x.device)
+        y, x_coord = torch.meshgrid(y_range, x_range, indexing='ij')
+        y = y.expand([b, 1, -1, -1])
+        x_coord = x_coord.expand([b, 1, -1, -1])
+        coord_feat = torch.cat([x_coord, y], 1)
+        return torch.cat([x, coord_feat], 1)
+
+    def forward(self, x):
+        return self.conv1(self.add_coord(x))
+
+
+# ==========================================
+# [改动3] Laplacian EdgeEnhance
+# 原版：DW+PW 可学习残差，提取的不是真正高频边界信息
+# 新版：固定 Laplacian 核（不参与梯度）提取边界响应，
+#       再经 BN+ReLU+PW 压缩，做残差叠加
+# ==========================================
+
+class EdgeEnhance(nn.Module):
+    """
+    边界增强模块：用固定 Laplacian 核提取真实高频边界，
+    经可学习 PW 投影后残差叠加，增强 mask 边界质量。
+    相比可学习 DW 核，固定 Laplacian 更稳定、不会退化。
+    """
+    def __init__(self, channels):
+        super().__init__()
+        self.bn = nn.BatchNorm2d(channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.pwconv = nn.Conv2d(channels, channels, kernel_size=1, bias=False)
+
+        # 固定 Laplacian 核，channels 组 depthwise，不参与梯度更新
+        lap = torch.tensor(
+            [[0., 1., 0.],
+             [1., -4., 1.],
+             [0., 1., 0.]], dtype=torch.float32
+        )
+        # shape: [channels, 1, 3, 3]
+        lap_kernel = lap.view(1, 1, 3, 3).expand(channels, -1, -1, -1).clone()
+        self.register_buffer('lap_kernel', lap_kernel)
+
+    def forward(self, x):
+        # depthwise Laplacian（groups=channels，提取每个通道的边界响应）
+        edge = F.conv2d(x, self.lap_kernel, padding=1, groups=x.shape[1])
+        edge = self.relu(self.bn(edge))
+        edge = self.pwconv(edge)
+        return x + edge
+
+
+# ==========================================
+# [改动2] LanguageSE — 文本引导通道注意力
+# 原版：SEBlock 是纯视觉通道注意力，忽略了语言信息
+# 新版：将视觉全局向量与文本向量拼接后联合生成通道权重，
+#       使通道选择直接受语言指令引导
+# ==========================================
+
+class LanguageSE(nn.Module):
+    """
+    语言引导 SE 注意力。
+    Args:
+        vis_channels: 视觉特征通道数
+        txt_channels: 文本向量维度（与 FPN out_channels[2] 一致）
+        reduction: 压缩比
+    """
+    def __init__(self, vis_channels, txt_channels, reduction=16):
+        super().__init__()
+        self.pool = nn.AdaptiveAvgPool2d(1)
+        mid = max(vis_channels // reduction, 8)
+        self.fuse = nn.Linear(vis_channels + txt_channels, mid, bias=False)
+        self.fc_out = nn.Sequential(
+            nn.ReLU(True),
+            nn.Linear(mid, vis_channels, bias=False),
+            nn.Sigmoid()
+        )
+
+    def forward(self, x, txt_vec):
+        """
+        x:       [B, C, H, W]  视觉特征
+        txt_vec: [B, D]        文本全局向量（经过 txt_proj 之后的）
+        """
+        v = self.pool(x).flatten(1)                  # [B, C]
+        fused = torch.cat([v, txt_vec], dim=1)       # [B, C+D]
+        weight = self.fc_out(self.fuse(fused))       # [B, C]
+        return x * weight.unsqueeze(-1).unsqueeze(-1)
+
+
+# ==========================================
+# [改动1] FiLM 文本融合辅助模块
+# 原版：f5 = norm(f5 * state)  —— 只有乘法，无偏置，表达能力受限
+# 新版：gamma/beta 双路调制，f5 = norm(f5 * (1+gamma) + beta)
+#       f4/f3 也各加一个可学习 beta 偏置项
+# ==========================================
+
+class FiLMLayer(nn.Module):
+    """
+    Feature-wise Linear Modulation：
+    对视觉特征做 y = (1 + gamma) * x + beta 调制。
+    gamma/beta 由文本向量经线性变换生成。
+    """
+    def __init__(self, txt_dim, vis_channels):
+        super().__init__()
+        self.gamma_fc = nn.Linear(txt_dim, vis_channels, bias=False)
+        self.beta_fc  = nn.Linear(txt_dim, vis_channels, bias=False)
+
+    def forward(self, x, txt_vec):
+        """
+        x:       [B, C, H, W]
+        txt_vec: [B, D]
+        """
+        gamma = self.gamma_fc(txt_vec).unsqueeze(-1).unsqueeze(-1)  # [B,C,1,1]
+        beta  = self.beta_fc(txt_vec).unsqueeze(-1).unsqueeze(-1)   # [B,C,1,1]
+        return x * (1 + gamma) + beta
+
+
+# ==========================================
+# Improved FPN
+# ==========================================
+
+class FPN(nn.Module):
+
+    def __init__(self,
+                 in_channels=[512, 1024, 1024],
+                 out_channels=[256, 512, 1024]):
+        super(FPN, self).__init__()
+
+        # ---- Text Projection ----
+        self.txt_proj = linear_layer(in_channels[2], out_channels[2])
+
+        # ---- [改动1] FiLM 调制层 ----
+        # P5 用完整 FiLM（gamma+beta），P4/P3 只加 beta（成本更低）
+        self.film_p5 = FiLMLayer(out_channels[2], out_channels[2])
+        self.beta_p4 = nn.Linear(out_channels[2], out_channels[1], bias=False)
+        self.beta_p3 = nn.Linear(out_channels[2], out_channels[1], bias=False)
+
+        # ---- Fusion Stage 1 (P5, 1/32) ----
+        self.f1_v_proj = conv_layer(in_channels[2], out_channels[2], 1, 0)
+        self.norm_layer = nn.Sequential(
+            nn.BatchNorm2d(out_channels[2]),
+            nn.ReLU(True)
+        )
+
+        # ---- Fusion Stage 2 (P4, 1/16) ----
+        self.f2_v_proj = conv_layer(in_channels[1], out_channels[1], 3, 1)
+        self.f2_cat = conv_layer(out_channels[2] + out_channels[1], out_channels[1], 1, 0)
+
+        # ---- Fusion Stage 3 (P3, 1/8) ----
+        self.f3_v_proj = conv_layer(in_channels[0], out_channels[0], 3, 1)
+        self.f3_cat = conv_layer(out_channels[0] + out_channels[1], out_channels[1], 1, 0)
+
+        # ---- Multi-scale Projection（统一到 1/8 分辨率）----
+        self.f4_proj5 = conv_layer(out_channels[2], out_channels[1], 3, 1)
+        self.f4_proj4 = conv_layer(out_channels[1], out_channels[1], 3, 1)
+        self.f4_proj3 = conv_layer(out_channels[1], out_channels[1], 3, 1)
+
+        # ---- PAN Bottom-up Path ----
+        self.bottom_up_p3 = conv_layer(out_channels[1], out_channels[1], 3, 1)
+        self.bottom_up_p4 = conv_layer(out_channels[1], out_channels[1], 3, 1)
+
+        # ---- Learnable Scale Fusion ----
+        self.scale_weights = nn.Parameter(torch.ones(3))
+
+        # ---- Aggregation ----
+        self.aggr = conv_layer(3 * out_channels[1], out_channels[1], 1, 0)
+
+        # ---- [改动2] LanguageSE（文本引导通道注意力）----
+        # txt_channels 与 txt_proj 输出维度一致（out_channels[2]）
+        self.se_block = LanguageSE(
+            vis_channels=out_channels[1],
+            txt_channels=out_channels[2],
+            reduction=16
+        )
+
+        # ---- [改动3] Laplacian EdgeEnhance ----
+        self.edge_enhance = EdgeEnhance(out_channels[1])
+
+        # ---- CoordConv Refinement ----
+        self.coordconv = nn.Sequential(
+            CoordConv(out_channels[1], out_channels[1], 3, 1),
+            conv_layer(out_channels[1], out_channels[1], 3, 1)
+        )
+
+    def forward(self, imgs, state):
+        v3, v4, v5 = imgs   # 1/8, 1/16, 1/32
+
+        # ---- [改动1] 文本投影（保留 raw_state 供后续 FiLM/LanguageSE 使用）----
+        raw_state = self.txt_proj(state)              # [B, out_ch[2]]
+        # state_sp = raw_state.unsqueeze(-1).unsqueeze(-1)   # [B, C, 1, 1]
+
+        # ---- Stage P5 (1/32) — FiLM 调制 ----
+        f5 = self.f1_v_proj(v5)
+        f5 = self.norm_layer(f5)
+        f5 = self.film_p5(f5, raw_state)             # FiLM: (1+gamma)*f5 + beta
+
+        # ---- Stage P4 (1/16) — 上采样融合 + beta 偏置 ----
+        f4 = self.f2_v_proj(v4)
+        f5_up = F.interpolate(f5, scale_factor=2, mode='bilinear', align_corners=False)
+        f4 = self.f2_cat(torch.cat([f4, f5_up], dim=1))
+        beta_p4 = self.beta_p4(raw_state).unsqueeze(-1).unsqueeze(-1)
+        f4 = f4 + beta_p4                            # 加文本偏置
+
+        # ---- Stage P3 (1/8) — 上采样融合 + beta 偏置 ----
+        f3 = self.f3_v_proj(v3)
+        f4_up = F.interpolate(f4, scale_factor=2, mode='bilinear', align_corners=False)
+        f3 = self.f3_cat(torch.cat([f3, f4_up], dim=1))
+        beta_p3 = self.beta_p3(raw_state).unsqueeze(-1).unsqueeze(-1)
+        f3 = f3 + beta_p3                            # 加文本偏置
+
+        # ---- Multi-scale Projection（对齐到 1/8）----
+        fq5 = self.f4_proj5(f5)
+        fq4 = self.f4_proj4(f4)
+        fq3 = self.f4_proj3(f3)
+        fq5 = F.interpolate(fq5, size=f3.shape[2:], mode='bilinear', align_corners=False)
+        fq4 = F.interpolate(fq4, size=f3.shape[2:], mode='bilinear', align_corners=False)
+
+        # ---- PAN Bottom-up Enhancement ----
+        p3 = fq3
+        p4 = self.bottom_up_p3(fq4 + p3)
+        p5 = self.bottom_up_p4(fq5 + p4)
+
+        # ---- Learnable Scale Fusion ----
+        scale = F.softmax(self.scale_weights, dim=0)
+        fq = torch.cat([p3 * scale[0], p4 * scale[1], p5 * scale[2]], dim=1)
+
+        # ---- Aggregation ----
+        fq = self.aggr(fq)
+
+        # ---- [改动2] LanguageSE：文本引导通道注意力 ----
+        fq = self.se_block(fq, raw_state)
+
+        # ---- [改动3] Laplacian EdgeEnhance ----
+        fq = self.edge_enhance(fq)
+
+        # ---- CoordConv Refinement ----
+        fq = self.coordconv(fq)
+
+        return fq
+
+
+# ==========================================
+# Projector（原版，未改动）
+# ==========================================
+
+class Projector(nn.Module):
+    def __init__(self, word_dim=1024, in_dim=256, kernel_size=3):
+        super().__init__()
+        self.in_dim = in_dim
+        self.kernel_size = kernel_size
+        self.vis = nn.Sequential(
+            nn.Upsample(scale_factor=2, mode='bilinear'),
+            conv_layer(in_dim * 2, in_dim * 2, 3, padding=1),
+            nn.Upsample(scale_factor=2, mode='bilinear'),
+            conv_layer(in_dim * 2, in_dim, 3, padding=1),
+            nn.Conv2d(in_dim, in_dim, 1)
+        )
+        out_dim = 1 * in_dim * kernel_size * kernel_size + 1
+        self.txt = nn.Linear(word_dim, out_dim)
+
+    def forward(self, x, word):
+        x = self.vis(x)
+        B, C, H, W = x.size()
+        x = x.reshape(1, B * C, H, W)
+        word = self.txt(word)
+        weight, bias = word[:, :-1], word[:, -1]
+        weight = weight.reshape(B, C, self.kernel_size, self.kernel_size)
+        out = F.conv2d(x, weight, padding=self.kernel_size // 2,
+                       groups=weight.size(0), bias=bias)
+        out = out.transpose(0, 1)
+        return out
+
+
+# ==========================================
+# TransformerDecoderLayer（原版，未改动）
+# ==========================================
+
+class TransformerDecoderLayer(nn.Module):
+    def __init__(self, d_model=512, nhead=9, dim_feedforward=2048, dropout=0.1):
+        super().__init__()
+        self.self_attn_norm = nn.LayerNorm(d_model)
+        self.cross_attn_norm = nn.LayerNorm(d_model)
+        self.self_attn = nn.MultiheadAttention(d_model, nhead, dropout=dropout)
+        self.multihead_attn = nn.MultiheadAttention(
+            d_model, nhead, dropout=dropout, kdim=d_model, vdim=d_model)
+        self.ffn = nn.Sequential(
+            nn.Linear(d_model, dim_feedforward),
+            nn.ReLU(True),
+            nn.Dropout(dropout),
+            nn.LayerNorm(dim_feedforward),
+            nn.Linear(dim_feedforward, d_model)
+        )
+        self.norm1 = nn.LayerNorm(d_model)
+        self.norm2 = nn.LayerNorm(d_model)
+        self.norm3 = nn.LayerNorm(d_model)
+        self.dropout1 = nn.Dropout(dropout)
+        self.dropout2 = nn.Dropout(dropout)
+        self.dropout3 = nn.Dropout(dropout)
+
+    def with_pos_embed(self, tensor, pos):
+        return tensor if pos is None else tensor + pos.to(tensor.device)
+
+    def forward(self, vis, txt, vis_pos, txt_pos, pad_mask):
+        vis2 = self.norm1(vis)
+        q = k = self.with_pos_embed(vis2, vis_pos)
+        vis2 = self.self_attn(q, k, value=vis2)[0]
+        vis2 = self.self_attn_norm(vis2)
+        vis = vis + self.dropout1(vis2)
+
+        vis2 = self.norm2(vis)
+        vis2 = self.multihead_attn(
+            query=self.with_pos_embed(vis2, vis_pos),
+            key=self.with_pos_embed(txt, txt_pos),
+            value=txt,
+            key_padding_mask=pad_mask
+        )[0]
+        vis2 = self.cross_attn_norm(vis2)
+        vis = vis + self.dropout2(vis2)
+
+        vis2 = self.norm3(vis)
+        vis2 = self.ffn(vis2)
+        vis = vis + self.dropout3(vis2)
+        return vis
+
+
+# ==========================================
+# TransformerDecoder（原版，未改动）
+# ==========================================
+
+class TransformerDecoder(nn.Module):
+    def __init__(self, num_layers, d_model, nhead, dim_ffn, dropout,
+                 return_intermediate=False):
+        super().__init__()
+        self.layers = nn.ModuleList([
+            TransformerDecoderLayer(d_model=d_model, nhead=nhead,
+                                    dim_feedforward=dim_ffn, dropout=dropout)
+            for _ in range(num_layers)
+        ])
+        self.num_layers = num_layers
+        self.norm = nn.LayerNorm(d_model)
+        self.return_intermediate = return_intermediate
+
+    @staticmethod
+    def pos1d(d_model, length):
+        if d_model % 2 != 0:
+            raise ValueError(
+                "Cannot use sin/cos positional encoding with odd dim (got dim={:d})".format(d_model))
+        pe = torch.zeros(length, d_model)
+        position = torch.arange(0, length).unsqueeze(1)
+        div_term = torch.exp(
+            torch.arange(0, d_model, 2, dtype=torch.float) * -(math.log(10000.0) / d_model))
+        pe[:, 0::2] = torch.sin(position.float() * div_term)
+        pe[:, 1::2] = torch.cos(position.float() * div_term)
+        return pe.unsqueeze(1)
+
+    @staticmethod
+    def pos2d(d_model, height, width):
+        if d_model % 4 != 0:
+            raise ValueError(
+                "Cannot use sin/cos positional encoding with odd dimension (got dim={:d})".format(d_model))
+        pe = torch.zeros(d_model, height, width)
+        d_model = int(d_model / 2)
+        div_term = torch.exp(
+            torch.arange(0., d_model, 2) * -(math.log(10000.0) / d_model))
+        pos_w = torch.arange(0., width).unsqueeze(1)
+        pos_h = torch.arange(0., height).unsqueeze(1)
+        pe[0:d_model:2, :, :] = \
+            torch.sin(pos_w * div_term).transpose(0, 1).unsqueeze(1).repeat(1, height, 1)
+        pe[1:d_model:2, :, :] = \
+            torch.cos(pos_w * div_term).transpose(0, 1).unsqueeze(1).repeat(1, height, 1)
+        pe[d_model::2, :, :] = \
+            torch.sin(pos_h * div_term).transpose(0, 1).unsqueeze(2).repeat(1, 1, width)
+        pe[d_model + 1::2, :, :] = \
+            torch.cos(pos_h * div_term).transpose(0, 1).unsqueeze(2).repeat(1, 1, width)
+        return pe.reshape(-1, 1, height * width).permute(2, 1, 0)
+
+    def forward(self, vis, txt, pad_mask):
+        B, C, H, W = vis.size()
+        _, L, D = txt.size()
+        vis_pos = self.pos2d(C, H, W)
+        txt_pos = self.pos1d(D, L)
+        vis = vis.reshape(B, C, -1).permute(2, 0, 1)
+        txt = txt.permute(1, 0, 2)
+        output = vis
+        intermediate = []
+        for layer in self.layers:
+            output = layer(output, txt, vis_pos, txt_pos, pad_mask)
+            if self.return_intermediate:
+                intermediate.append(self.norm(output).permute(1, 2, 0))
+
+        if self.norm is not None:
+            output = self.norm(output).permute(1, 2, 0)
+            if self.return_intermediate:
+                intermediate.pop()
+                intermediate.append(output)
+                return intermediate
+            else:
+                return output
+        return output

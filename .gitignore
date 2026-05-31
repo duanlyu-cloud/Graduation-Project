@@ -1,0 +1,9 @@
+**/exp/
+**/mask/
+*mask*.png
+*mask*.jpg
+**/datasets/
+*.json
+*.p
+*.pkl
+*.pt

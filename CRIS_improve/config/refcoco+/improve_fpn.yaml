@@ -1,0 +1,69 @@
+DATA:
+  dataset: refcoco+
+  train_lmdb: datasets/lmdb/refcoco+/train.lmdb
+  train_split: train
+  val_lmdb: datasets/lmdb/refcoco+/testA.lmdb
+  val_split: testA
+  mask_root: datasets/masks/refcoco+
+
+TRAIN:
+  # Base Arch
+  clip_pretrain: pretrain/RN50.pt
+  input_size: 416
+  word_len: 17
+  word_dim: 1024
+  vis_dim: 512
+  fpn_in: [512, 1024, 1024]
+  fpn_out: [256, 512, 1024]
+  sync_bn: False
+  # Decoder
+  num_layers: 3
+  num_head: 8
+  dim_ffn: 2048
+  dropout: 0.2
+  intermediate: False
+  # Training Setting
+  workers: 4
+  workers_val: 4
+
+  epochs: 50
+  milestones: [45,48]
+  start_epoch: 0
+
+  batch_size: 32
+  batch_size_val: 32
+  accumulation_steps: 2
+
+  base_lr: 0.00005
+  lr_decay: 0.1
+  lr_multi: 0.1
+  weight_decay: 0.00001
+  max_norm: 0.
+  manual_seed: 0
+  print_freq: 100
+
+  warmup: 1000
+  clip_norm: 1.0
+
+  # Resume & Save
+  exp_name: refcoco+_improve_auc_fpn
+  output_folder: exp/refcoco+
+  save_freq: 1
+  weight:
+  resume: 
+  evaluate: True
+
+# pointing loss
+  use_pointing_loss: False
+
+Distributed:
+  dist_url: tcp://localhost:3685
+  dist_backend: 'nccl'
+  multiprocessing_distributed: False
+  world_size: 1
+  rank: 0
+TEST:
+  test_split: testA
+  test_lmdb: datasets/lmdb/refcoco+/testA.lmdb
+  visualize: False
+  weight: exp/refcoco+/refcoco+_improve_auc_fpn/best_model.pth
